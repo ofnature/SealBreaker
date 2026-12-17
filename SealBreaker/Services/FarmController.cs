@@ -118,6 +118,8 @@ public sealed class FarmController : IDisposable
     ];
     private const int GcLandingPathTimeoutMs = 180_000;
     private const int GcWaypointTimeoutMs = 45_000;
+    private const int NavReadyTimeoutMs = 60_000;
+    private const int DirectRepairTimeoutMs = 90_000;
     private const int MappedStepTimeoutMs = 60_000;
     private const float MappedStepArriveRange = 3f;
     private const int MappedStepMsPerWaypoint = 30_000;
@@ -689,7 +691,9 @@ public sealed class FarmController : IDisposable
 
         var zone = Service.ClientState.TerritoryType;
         var officerZone = GcOfficerZoneId[gcIdx];
-        var routeDesc = GcNavRoutes.HasRepairRoute(Plugin.Config, gcIdx)
+        var routeDesc = GcNavRoutes.UseDirectRepairRoute(Plugin.Config, gcIdx, returning: false)
+            ? "one direct Ariadne route"
+            : GcNavRoutes.HasRepairRoute(Plugin.Config, gcIdx)
             ? $"{GcNavRoutes.GetRepairPath(Plugin.Config, gcIdx).Length} waypoint repair route"
             : "direct vnav to mender";
 
@@ -1994,6 +1998,17 @@ public sealed class FarmController : IDisposable
 
         var gcIdx = Plugin.Config.GrandCompanyIndex;
         var town = Plugin.Config.TownNav(gcIdx);
+        await WaitForNavReadyAsync();
+        if (GcNavRoutes.UseDirectRepairRoute(Plugin.Config, gcIdx, returning: false)
+            && await WalkDirectRepairRouteAsync(town.MenderPosition, MappedStepArriveRange, $"to {town.MenderName}"))
+        {
+            await InteractRepairMenderAsync(town.MenderPosition, town.MenderName);
+            return;
+        }
+
+        if (!IsRunning)
+            return;
+
         var repairPath = GcNavRoutes.GetRepairPath(Plugin.Config, gcIdx);
         if (repairPath.Length > 0)
         {
@@ -2008,6 +2023,52 @@ public sealed class FarmController : IDisposable
         }
 
         RouteGcNavigation(gcIdx, town.MenderPosition, town.MenderName, FarmState.OpenRepairNpc);
+    }
+
+    /// <summary>The whole repair leg as one request. False when it did not arrive: the caller falls
+    /// back to the mapped steps, which start from the one nearest to wherever this ended.</summary>
+    private async Task<bool> WalkDirectRepairRouteAsync(Vector3 dest, float range, string label)
+    {
+        await StatusAsync($"Walking straight {label}...");
+        if (await PathfindToPointAsync(dest, range, DirectRepairTimeoutMs))
+            return true;
+
+        if (IsRunning)
+        {
+            var detail = IpcManager.MovementFailureDetail();
+            await LogAsync($"WARN: direct route {label} did not arrive"
+                + (detail.Length > 0 ? $" — {detail}" : "") + " — using the mapped steps");
+        }
+
+        return false;
+    }
+
+    /// <summary>Give the movement plugin time to get a mesh for a zone we just arrived in. The first
+    /// visit to a town in a new season has none: Ariadne needs 11-17 s to build it, and every walk
+    /// asked for before that is refused at once (2026-12-17: repair stopped the farm in all three
+    /// towns that way). When the time runs out we carry on as before, with the reason in the log.</summary>
+    private async Task WaitForNavReadyAsync()
+    {
+        Task<bool> ReadyAsync() =>
+            Service.Framework.RunOnFrameworkThread(() => IpcManager.VnavAvailable && IpcManager.VnavIsReady());
+
+        if (!IsRunning || await ReadyAsync())
+            return;
+
+        await StatusAsync($"Waiting for {IpcManager.MovementProviderName}'s mesh for this zone...");
+        var since = DateTime.Now;
+        while (IsRunning && DateTime.Now - since < TimeSpan.FromMilliseconds(NavReadyTimeoutMs))
+        {
+            await Task.Delay(250);
+            if (!await ReadyAsync())
+                continue;
+
+            await LogAsync($"{IpcManager.MovementProviderName}'s mesh is ready after {(DateTime.Now - since).TotalSeconds:F0}s");
+            return;
+        }
+
+        if (IsRunning)
+            await LogAsync($"WARN: no mesh after {NavReadyTimeoutMs / 1000}s — {IpcManager.MovementFailureDetail()}");
     }
 
     private async Task InteractRepairMenderAsync(Vector3 menderPos, string menderName)
@@ -2088,15 +2149,19 @@ public sealed class FarmController : IDisposable
         await WaitForMovementStopAsync(300);
 
         var gcIdx = Plugin.Config.GrandCompanyIndex;
+        // Limsa walks back to the hub on the walkway: the officer's own spot is cut off from it on the mesh.
+        var returnedDirect = GcNavRoutes.UseDirectRepairRoute(Plugin.Config, gcIdx, returning: true)
+            && await WalkDirectRepairRouteAsync(
+                gcIdx == 0 ? MaelstromGcUpperHub : GcOfficerPos[gcIdx], MappedStepArriveRange, "back to the Grand Company");
         var returnPath = GcNavRoutes.GetRepairReturnPath(Plugin.Config, gcIdx);
 
-        if (returnPath.Length > 0)
+        if (!returnedDirect && IsRunning && returnPath.Length > 0)
         {
             await StatusAsync("Walking back from mender...");
             await WalkHumanizedRouteAsync(returnPath, reverse: false, "Repair return", preventBacktrack: true);
         }
 
-        if (gcIdx == 0 && IsRunning)
+        if (!returnedDirect && gcIdx == 0 && IsRunning)
         {
             await LogAsync($"Return vnav → {MaelstromGcUpperHub}...");
             if (!await PathfindToPointAsync(MaelstromGcUpperHub, 6f, GcWaypointTimeoutMs))
@@ -2126,6 +2191,9 @@ public sealed class FarmController : IDisposable
                 await BreakNpcInteractionAsync();
             }
         }
+
+        await WaitForNavReadyAsync();
+        if (!IsRunning) return;
 
         await StatusAsync($"Navigating to {npcName}...");
 

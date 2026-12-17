@@ -160,6 +160,21 @@ internal static class GcNavRoutes
         return BakedGcCorridor[gcIdx];
     }
 
+    /// <summary>Walk the repair trip as one request each way instead of step by step. Ariadne only:
+    /// it plans the whole GC ↔ mender route in all three towns (checked 2026-12-17), while vnavmesh
+    /// has trouble over that distance and keeps the steps. A route the user recorded is theirs to
+    /// keep, so it still walks step by step.</summary>
+    public static bool UseDirectRepairRoute(Configuration cfg, int gcIdx, bool returning)
+    {
+        if (cfg.MovementProvider != Configuration.MovementProviderAriadne)
+            return false;
+
+        var town = cfg.TownNav(ClampGc(gcIdx));
+        var outCustom = town.UseCustomRepairNavWaypoints && town.RepairNavWaypoints.Count > 0;
+        var backCustom = town.UseCustomRepairReturnNavWaypoints && town.RepairReturnNavWaypoints.Count > 0;
+        return !outCustom && !(returning && backCustom); // the return defaults to the way out, reversed
+    }
+
     public static Vector3[] GetRepairPath(Configuration cfg, int gcIdx)
     {
         gcIdx = ClampGc(gcIdx);
