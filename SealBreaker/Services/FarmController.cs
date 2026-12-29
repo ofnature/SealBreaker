@@ -1982,6 +1982,11 @@ public sealed class FarmController : IDisposable
     private const float NpcInteractRange = 3.25f;
     private const float NpcApproachRange = 3.0f;
     private const float RepairNpcApproachRange = 1.6f;
+    /// <summary>On the way in, the mender is asked for its menu from here on (if the game agrees it is in reach).</summary>
+    private const float MenderInteractStartRange = 4f;
+    /// <summary>Farther off than this, an interact is not even tried.</summary>
+    private const float MenderInteractTryRange = 8f;
+    private const int MenderApproachTimeoutMs = 30_000;
     private const float GenericRepairReturnReconnectRadius = 40f;
     private static readonly Random _rng = new();
 
@@ -1999,11 +2004,19 @@ public sealed class FarmController : IDisposable
         var gcIdx = Plugin.Config.GrandCompanyIndex;
         var town = Plugin.Config.TownNav(gcIdx);
         await WaitForNavReadyAsync();
-        if (GcNavRoutes.UseDirectRepairRoute(Plugin.Config, gcIdx, returning: false)
-            && await WalkDirectRepairRouteAsync(town.MenderPosition, MappedStepArriveRange, $"to {town.MenderName}"))
+        if (GcNavRoutes.UseDirectRepairRoute(Plugin.Config, gcIdx, returning: false))
         {
-            await InteractRepairMenderAsync(town.MenderPosition, town.MenderName);
-            return;
+            await StatusAsync($"Walking straight to {town.MenderName}...");
+            var direct = await TryOpenMenderMenuAsync(town.MenderPosition, town.MenderName, DirectRepairTimeoutMs);
+            if (direct.Opened)
+                return;
+
+            if (IsRunning)
+            {
+                var detail = IpcManager.MovementFailureDetail();
+                await LogAsync($"WARN: direct route to {town.MenderName} did not open the repair menu ({direct.Where})"
+                    + (detail.Length > 0 ? $" — {detail}" : "") + " — using the mapped steps");
+            }
         }
 
         if (!IsRunning)
@@ -2076,55 +2089,133 @@ public sealed class FarmController : IDisposable
         if (!IsRunning)
             return;
 
+        var result = await TryOpenMenderMenuAsync(menderPos, menderName, MenderApproachTimeoutMs);
+        if (result.Opened || !IsRunning)
+            return;
+
+        var detail = IpcManager.MovementFailureDetail();
+        if (detail.Length > 0)
+            await LogAsync($"WARN: could not open the repair menu — {detail}");
+        await SetErrorAsync($"Could not open repair menu for {menderName} ({result.Where})");
+    }
+
+    /// <summary>One walk straight at the mender, as close as the route goes, asking for the repair
+    /// menu the moment the game puts the mender in reach — not a walk that stops short and then a
+    /// second, shorter one. A try that opens nothing walks the route out to its end before the next
+    /// try. Where = how far off the mender was at the last look, for the log and the stop reason.</summary>
+    private async Task<(bool Opened, string Where)> TryOpenMenderMenuAsync(
+        Vector3 menderPos, string menderName, int walkTimeoutMs)
+    {
         IpcManager.VnavStop();
         await WaitForMovementStopAsync(500);
 
-        if (IsAddonVisible("Repair"))
+        if (await Service.Framework.RunOnFrameworkThread(() => IsAddonVisible("Repair")))
         {
             await LogAsync("Repair window already open");
             await BeginRepairPhaseAsync();
-            return;
+            return (true, "");
         }
 
-        var approachPos = await Service.Framework.RunOnFrameworkThread(() =>
-            FindNpcByName(menderName, menderPos, 80f)?.Position ?? menderPos);
-        var dist = await GetPlayerDistToAsync(approachPos);
-        if (dist.HasValue && dist.Value > RepairNpcApproachRange)
+        Task<(bool Found, float Dist, bool InReach, Vector3 Pos)> ReachAsync() =>
+            Service.Framework.RunOnFrameworkThread(() => GetMenderReach(menderName, menderPos));
+
+        const int maxTries = 3;
+        var reach = await ReachAsync();
+        for (var attempt = 1; attempt <= maxTries && IsRunning; attempt++)
         {
-            await LogAsync($"Short vnav to {menderName} ({dist.Value:F1}y away)...");
-            await PathfindToPointAsync(approachPos, RepairNpcApproachRange, 30_000);
-            IpcManager.VnavStop();
-            await WaitForMovementStopAsync(500);
-        }
-
-        if (!IsRunning)
-            return;
-
-        await LogAsync($"Interacting with {menderName}...");
-        await Service.Framework.RunOnFrameworkThread(() => _expectNpcMenu = true);
-        await Service.Framework.RunOnFrameworkThread(() => TargetAndInteract(menderName, menderPos));
-        await Task.Delay(600);
-        IpcManager.VnavStop();
-
-        if (await WaitForAddonVisibleAsync("Repair", 3000))
-        {
-            await BeginRepairPhaseAsync();
-            return;
-        }
-
-        if (await WaitForAddonVisibleAsync("SelectString", 3000))
-        {
-            await Service.Framework.RunOnFrameworkThread(() => SelectSelectStringOption(0));
-            await Task.Delay(250);
-            if (await WaitForAddonVisibleAsync("Repair", 5000))
+            var walkOut = attempt > 1; // the first try stops as soon as the mender is in reach
+            if (walkOut ? reach.Dist > RepairNpcApproachRange + 0.75f : !reach.InReach)
             {
-                await BeginRepairPhaseAsync();
-                return;
+                if (reach.Found)
+                    await LogAsync($"Walking up to {menderName} ({reach.Dist:F1}y away)...");
+                if (await IpcManager.VnavPrepareForPathfindAsync()
+                    && await IpcManager.VnavMoveCloseToAsync(reach.Pos, false, RepairNpcApproachRange))
+                {
+                    var deadline = DateTime.Now.AddMilliseconds(
+                        walkOut ? Math.Min(walkTimeoutMs, MenderApproachTimeoutMs) : walkTimeoutMs);
+                    var idlePolls = 0;
+                    while (IsRunning && DateTime.Now < deadline && idlePolls < 3)
+                    {
+                        await Task.Delay(100);
+                        reach = await ReachAsync();
+                        if (!walkOut && reach.InReach)
+                            break;
+
+                        idlePolls = IpcManager.VnavPathActive() ? 0 : idlePolls + 1;
+                    }
+                }
+                else if (IsRunning)
+                {
+                    await LogAsync($"WARN: no walk to {menderName} — {IpcManager.MovementFailureDetail()}");
+                }
+
+                IpcManager.VnavStop();
+                await WaitForMovementStopAsync(500);
+                reach = await ReachAsync();
+            }
+
+            if (!IsRunning)
+                break;
+
+            if (!reach.Found || reach.Dist > MenderInteractTryRange)
+            {
+                await Task.Delay(Jitter(400)); // nowhere near: asking from here opens nothing
+                continue;
+            }
+
+            await LogAsync($"Interacting with {menderName} from {reach.Dist:F1}y...");
+            await Service.Framework.RunOnFrameworkThread(() => _expectNpcMenu = true);
+            await Service.Framework.RunOnFrameworkThread(() => TargetAndInteract(menderName, menderPos));
+
+            var menuDeadline = DateTime.Now.AddMilliseconds(3000);
+            while (IsRunning && DateTime.Now < menuDeadline)
+            {
+                if (await Service.Framework.RunOnFrameworkThread(() => IsAddonVisible("Repair")))
+                {
+                    await BeginRepairPhaseAsync();
+                    return (true, "");
+                }
+
+                if (await Service.Framework.RunOnFrameworkThread(() => IsAddonVisible("SelectString")))
+                {
+                    await Service.Framework.RunOnFrameworkThread(() => SelectSelectStringOption(0));
+                    await Task.Delay(250);
+                    if (await WaitForAddonVisibleAsync("Repair", 5000))
+                    {
+                        await BeginRepairPhaseAsync();
+                        return (true, "");
+                    }
+
+                    _expectNpcMenu = false;
+                    return (false, "its menu opened, the repair window did not");
+                }
+
+                await Task.Delay(100);
             }
         }
 
         _expectNpcMenu = false;
-        await SetErrorAsync($"Could not open repair menu for {menderName}");
+        return (false, reach.Found ? $"{reach.Dist:F1}y away" : "mender not in sight");
+    }
+
+    /// <summary>The mender, how far off it is, and whether an interact would be accepted from here:
+    /// inside <see cref="MenderInteractStartRange"/> and passing the game's own range check.</summary>
+    private static unsafe (bool Found, float Dist, bool InReach, Vector3 Pos) GetMenderReach(string name, Vector3 hint)
+    {
+        var npc = FindNpcByName(name, hint, 80f);
+        var player = Service.ObjectTable.LocalPlayer;
+        if (npc == null || player == null)
+            return (false, float.MaxValue, false, hint);
+
+        var dist = Vector3.Distance(player.Position, npc.Position);
+        var events = FFXIVClientStructs.FFXIV.Client.Game.Event.EventFramework.Instance();
+        var inReach = dist <= MenderInteractStartRange
+            && (events == null
+                ? dist <= NpcInteractRange
+                : events->CheckInteractRange(
+                    (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)player.Address,
+                    (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)npc.Address, 1, false));
+        return (true, dist, inReach, npc.Position);
     }
 
     private async Task BeginRepairPhaseAsync()
